@@ -589,6 +589,10 @@ class Downloader:
                     self.log(f'视频「{card_name}」下载失败，已跳过：{exc}', 'error')
             self._emit()
 
+    def close(self) -> None:
+        """释放会话连接（供轻量校验等短生命周期用途）。"""
+        self.session.close()
+
     # ---------- 主流程 ----------
 
     def execute(self) -> Stats:
@@ -684,6 +688,67 @@ class Downloader:
             self.log(f'打包 ZIP 失败：{exc}', 'error')
 
 
+def read_system_clipboard() -> str:
+    """读取系统剪贴板文本（桌面窗口模式使用）。在工作线程中调用。
+
+    剪贴板为空、内容不是文本或读取失败时抛出带可读原因的异常。
+    """
+    import tkinter
+    root = tkinter.Tk()
+    root.withdraw()
+    try:
+        try:
+            text = root.clipboard_get()
+        except tkinter.TclError as exc:
+            raise RuntimeError('剪贴板为空或内容不是文本，请先复制收藏集链接') from exc
+        return str(text)
+    finally:
+        root.destroy()
+
+
+def validate_collection_link(raw: str) -> dict:
+    """校验链接是否对应有效收藏集。在工作线程中调用。
+
+    返回 {'ok': bool, 'title': str, 'count': int, 'names': list[str], 'error': str}。
+    ok=True 时 title 为活动名称、names 为收藏集名称列表；失败时 error 为可读原因。
+    """
+    result = {'ok': False, 'title': '', 'count': 0, 'names': [], 'error': ''}
+    options = Options(url=raw, out_dir=Path('.'), retries=2, timeout=10)
+    checker = Downloader(options, log=lambda *a, **k: None,
+                         progress=lambda *a, **k: None,
+                         cancel_event=threading.Event())
+    try:
+        act_id, lottery_id = checker.resolve_act_info(raw)
+        act_data = checker.fetch_act(act_id)
+        data = act_data['data']
+        result['title'] = str(data.get('title') or data.get('act_title') or f'活动 {act_id}')
+        lids: list[str] = []
+        for item in data.get('lottery_list') or []:
+            lid = str(item.get('lottery_id') or '')
+            if lid and lid not in lids:
+                lids.append(lid)
+        if lottery_id:
+            if lottery_id not in lids:
+                result['error'] = '链接指向的收藏集不在该活动中，可能已被移除或链接有误'
+                return result
+            lids = [lottery_id]  # 链接指向单个收藏集时只预览它
+        result['count'] = len(lids)
+        for lid in lids[:5]:  # 最多预览前 5 个名称，避免过多请求
+            try:
+                detail = checker.fetch_detail(act_id, lid)
+                name = detail['data'].get('name') or f'收藏集 {lid}'
+                result['names'].append(str(name))
+            except Exception:
+                result['names'].append(f'收藏集 {lid}')
+        result['ok'] = True
+        return result
+    except Exception as exc:
+        result['error'] = str(exc)
+        return result
+    finally:
+        checker.close()
+
+
 # ===================== 界面层 =====================
 
 class TaskState:
@@ -699,6 +764,7 @@ class TaskState:
         self.qr_image_name: str = ''
         self.qr_url: str = ''
         self.preview_src: str = ''
+        self.link_check_seq: int = 0
 
 
 def get_state() -> TaskState:
@@ -768,8 +834,13 @@ def index() -> None:
                         '收藏集链接 / 分享文案',
                         placeholder='可直接粘贴 B站分享文案，程序会自动提取其中的链接',
                     ).classes('w-full').props('outlined rows=3 autogrow')
-                    ui.label('支持完整分享链接、b23.tv 短链，以及带标题表情的整段分享文案。') \
-                        .classes('soft-hint')
+                    with ui.row().classes('items-center gap-3 w-full'):
+                        ui.label('支持完整分享链接、b23.tv 短链，以及带标题表情的整段分享文案。') \
+                            .classes('soft-hint')
+                        paste_btn = ui.button('从剪贴板粘贴', icon='content_paste') \
+                            .props('outline dense size=sm color=primary') \
+                            .tooltip('读取剪贴板中的分享文案并填入上方输入框')
+                    link_check = ui.label('').classes('text-sm q-mt-xs')
                 with ui.tab_panel(tab_qr):
                     if not QR_READY:
                         ui.label(f'二维码识别依赖不可用：{QR_IMPORT_ERROR}') \
@@ -982,6 +1053,75 @@ def index() -> None:
 
     ui.timer(0.2, drain_events)
 
+    # ---------- 链接即时校验 ----------
+
+    async def check_link_input() -> None:
+        """输入停顿后校验链接：合法则预览收藏集名称，不合法提示重新输入。"""
+        raw = (url_input.value or '').strip()
+        state.link_check_seq += 1
+        seq = state.link_check_seq
+        if not raw:
+            link_check.text = ''
+            return
+        if not (extract_urls(raw) or raw.startswith('b23.tv')):
+            link_check.text = '未识别到链接，请粘贴完整的收藏集分享链接'
+            link_check.classes(replace='text-sm q-mt-xs text-warning')
+            return
+        link_check.text = '正在校验链接…'
+        link_check.classes(replace='text-sm q-mt-xs text-grey')
+        result = await run.io_bound(validate_collection_link, raw)
+        if seq != state.link_check_seq or (url_input.value or '').strip() != raw:
+            return  # 输入已变化，丢弃过期结果
+        if result['ok']:
+            names = '、'.join(f'「{n}」' for n in result['names'])
+            more = f" 等 {result['count']} 个收藏集" if result['count'] > len(result['names']) \
+                else f"（共 {result['count']} 个收藏集）"
+            link_check.text = f"✓ 链接有效：{result['title']}｜{names}{more}"
+            link_check.classes(replace='text-sm q-mt-xs text-positive')
+        else:
+            link_check.text = f"✗ 链接无效：{result['error']}，请重新输入合法的收藏集链接"
+            link_check.classes(replace='text-sm q-mt-xs text-negative')
+
+    def schedule_link_check() -> None:
+        """防抖：每次输入变化重新计时，停顿 0.6 秒后才发起校验。"""
+        if hasattr(schedule_link_check, 'timer'):
+            schedule_link_check.timer.cancel(with_current_invocation=True)
+        schedule_link_check.timer = ui.timer(0.6, check_link_input, once=True)
+
+    url_input.on_value_change(lambda e: schedule_link_check())
+
+    # ---------- 剪贴板粘贴 ----------
+
+    async def paste_from_clipboard() -> None:
+        """读取剪贴板文本填入链接框；桌面窗口读系统剪贴板，浏览器读页面剪贴板。"""
+        text: str | None = None
+        if app.native.main_window is not None:
+            try:
+                text = await run.io_bound(read_system_clipboard)
+            except Exception as exc:
+                ui.notify(str(exc), type='warning', multi_line=True)
+                return
+        else:
+            try:
+                text = await ui.run_javascript(
+                    'navigator.clipboard.readText()', timeout=5.0)
+            except TimeoutError:
+                ui.notify('读取剪贴板超时，请改用 Ctrl+V 直接粘贴', type='warning')
+                return
+            except Exception:
+                ui.notify('浏览器不允许读取剪贴板（需 HTTPS 或授权），请改用 Ctrl+V 直接粘贴',
+                          type='warning', multi_line=True)
+                return
+        text = (text or '').strip()
+        if not text:
+            ui.notify('剪贴板为空，请先复制收藏集分享链接', type='warning')
+            return
+        url_input.value = text
+        ui.notify('已从剪贴板粘贴，正在校验链接…', type='info')
+        schedule_link_check()
+
+    paste_btn.on_click(paste_from_clipboard)
+
     # ---------- 任务控制 ----------
 
     def resolve_input_url() -> str:
@@ -1077,6 +1217,21 @@ def index() -> None:
             state.running = False
             start_btn.enable()
             cancel_btn.disable()
+            # 任务结束（完成/取消/出错）后清空本次输入，避免下一个收藏集
+            # 误用上一个链接或二维码；下载选项与保存目录保持不变。
+            url_input.value = ''
+            state.link_check_seq += 1  # 作废仍在途的链接校验结果
+            link_check.text = ''
+            state.qr_url = ''
+            state.qr_image_name = ''
+            state.preview_src = ''
+            upload.reset()
+            qr_status.text = '未选择图片'
+            qr_result.text = ''
+            qr_preview.set_source('')
+            qr_preview.style('display:none')
+            source_tabs.set_value(tab_url)
+            append_log('已清空本次链接与二维码，可直接输入下一个收藏集', 'info')
             if state.result_dir and state.result_dir.exists():
                 with result_box:
                     ui.button('打开结果目录', icon='folder_open').props('outline dense size=sm') \

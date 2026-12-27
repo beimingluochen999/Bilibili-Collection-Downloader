@@ -8,7 +8,7 @@
 """
 from PyInstaller.utils.hooks import collect_all
 
-PROJECT = r'C:\Users\beimi\Desktop\Bilibili Collection Downloader'
+PROJECT = r'D:\git codelife\Bilibili-Collection-Downloader'
 PYZBAR = r'C:\Users\beimi\AppData\Local\Programs\Python\Python314\Lib\site-packages\pyzbar'
 
 datas = [
@@ -130,7 +130,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='B站收藏集下载器-桌面版',
+    name='Bilibili-Collection-Downloader',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
